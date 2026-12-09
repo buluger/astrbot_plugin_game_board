@@ -98,3 +98,14 @@ git clone https://github.com/buluger/astrbot_plugin_game_board
 ## 许可
 
 MIT
+
+## 0.2.6 修复：Steam 国区下架的游戏「搜得到、加不上」
+
+FIFA 22 这类在国区下架的老作，`storesearch` 还能搜到，但 `appdetails?cc=cn` 直接回
+`success:false`，于是 `/推荐` 报「没拉到这个游戏的资料」。现在 `SteamSource.detail()`：
+
+1. 先按配置区服（默认 cn）请求；
+2. 失败就退美区（`cc=us&l=english`）再要一次，能拿到完整简介 + 英文标签；
+3. 美区也没数据时，退回 `storesearch` 用名字 + `header.jpg` 兜底入库（无简介、无标签，之后 `/贴标签` 补）。
+
+`user_tags()` 增加了 `country` / `language` 参数，跟随实际取到数据的区服抓标签。

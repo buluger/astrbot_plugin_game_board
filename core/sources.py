@@ -81,14 +81,20 @@ class SteamSource:
             )
         return out
 
-    async def user_tags(self, appid: str, limit: int = 8) -> list[str]:
+    async def user_tags(
+        self,
+        appid: str,
+        limit: int = 8,
+        country: str | None = None,
+        language: str | None = None,
+    ) -> list[str]:
         """抓商店页的「热门用户自定义标签」。
 
         appdetails 接口只给 genres / categories（单人、多人、动作这类），
         真正的玩家标签在商店页 HTML 的 app_tag 里，对游戏分类准得多。
         """
         url = f"https://store.steampowered.com/app/{appid}/"
-        params = {"l": self.language, "cc": self.country}
+        params = {"l": language or self.language, "cc": country or self.country}
         try:
             async with aiohttp.ClientSession(timeout=TIMEOUT, headers={"User-Agent": UA}) as s:
                 html = await _get_text(s, url, params=params)
@@ -104,14 +110,27 @@ class SteamSource:
         return out[:limit]
 
     async def detail(self, appid: str) -> GameInfo | None:
-        params = {"appids": appid, "l": self.language, "cc": self.country}
+        # 国区下架的游戏（FIFA 22 这类 EA 老作）appdetails 直接回 success:false，
+        # 但 storesearch 还搜得到 —— 表现就是「搜到了、加不上」。
+        # 所以先退美区再要一次，还不行就用搜索接口兜底（见 _from_search）。
+        d = None
+        used_country, used_language = self.country, self.language
         async with aiohttp.ClientSession(timeout=TIMEOUT, headers={"User-Agent": UA}) as s:
-            data = await _get_json(s, self._DETAIL, params=params)
-        payload = (data or {}).get(str(appid)) or {}
-        if not payload.get("success"):
-            return None
-        d = payload["data"]
-        tags = await self.user_tags(appid)
+            for cc, lang in ((self.country, self.language), ("us", "english")):
+                try:
+                    data = await _get_json(
+                        s, self._DETAIL, params={"appids": appid, "l": lang, "cc": cc}
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                payload = (data or {}).get(str(appid)) or {}
+                if payload.get("success"):
+                    d = payload["data"]
+                    used_country, used_language = cc, lang
+                    break
+        if d is None:
+            return await self._from_search(appid)
+        tags = await self.user_tags(appid, country=used_country, language=used_language)
         if not tags:
             # 锁区 / 年龄验证页拿不到标签时，退回 genres + categories
             tags = [g.get("description", "") for g in d.get("genres", [])]
@@ -130,6 +149,42 @@ class SteamSource:
             header_url=f"{cdn}/{appid}/library_hero.jpg",
             header_fallback=header_fallback,
         )
+
+    async def _from_search(self, appid: str) -> GameInfo | None:
+        """appdetails 彻底没数据（国区下架、美区也拿不到）时退回 storesearch。
+
+        搜到的条目至少还有名字和封面，能入库、能打分，别让人「搜到了却加不上」。
+        代价是没有简介、没有标签 —— 之后在群里 /贴标签 补就行。
+        """
+        try:
+            async with aiohttp.ClientSession(timeout=TIMEOUT, headers={"User-Agent": UA}) as s:
+                data = await _get_json(
+                    s,
+                    self._SEARCH,
+                    params={"term": str(appid), "l": self.language, "cc": self.country},
+                )
+        except Exception:  # noqa: BLE001
+            return None
+        for item in (data or {}).get("items") or []:
+            if str(item.get("id")) != str(appid):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                return None
+            # header.jpg 是 460x215，正好是卡片比例；缩略图只当兜底
+            cover = f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/header.jpg"
+            return GameInfo(
+                source=self.name,
+                source_id=str(appid),
+                name=name,
+                name_cn=name,
+                tags=[],
+                desc="",
+                cover_url=cover,
+                header_url=cover,
+                header_fallback=item.get("tiny_image", "") or cover,
+            )
+        return None
 
 
 class BangumiSource:
